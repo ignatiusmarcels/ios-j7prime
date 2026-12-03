@@ -63,6 +63,10 @@ enum Cmd {
     Bootlog {
         log_file: PathBuf,
     },
+    /// Offline check of an S-Boot boot.img, J7XNPAY1 kernel Image or SWEETXNU payload before flashing
+    Inspect {
+        path: PathBuf,
+    },
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -373,5 +377,161 @@ fn main() -> Result<()> {
         Cmd::PushLib { lib, extents, adb, dev } => cmd_push_lib(&lib, &extents, &adb, &dev),
         Cmd::AdbAudit { adb } => cmd_adb_audit(&adb),
         Cmd::Bootlog { log_file } => cmd_bootlog(&log_file),
+        Cmd::Inspect { path } => cmd_inspect(&path),
     }
+}
+
+// SWEETXNU layout (tools/mkpayload.py): magic[8], u32 version, u32 nsegs, 7x u64 at 0x10,
+// cmdline[608] at 0x48, segment table {vmaddr, vmsize, file_off, file_size} at 0x2a8.
+const SWEET_CMDLINE: usize = 0x48;
+const SWEET_CMDLINE_LEN: usize = 608;
+const SWEET_SEG_TABLE: usize = 0x2a8;
+const J7XNPAY_OFFSET: usize = 0x2000;
+
+fn rd_u32(b: &[u8], off: usize) -> Result<u32> {
+    let s = b.get(off..off + 4).with_context(|| format!("truncated u32 at {off:#x}"))?;
+    Ok(u32::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn rd_u64(b: &[u8], off: usize) -> Result<u64> {
+    let s = b.get(off..off + 8).with_context(|| format!("truncated u64 at {off:#x}"))?;
+    Ok(u64::from_le_bytes(s.try_into().unwrap()))
+}
+
+fn cstr(b: &[u8]) -> String {
+    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).into_owned()
+}
+
+fn page_up(n: usize) -> usize {
+    n.div_ceil(SBOOT_PAGE) * SBOOT_PAGE
+}
+
+fn inspect_sweetxnu(p: &[u8]) -> Result<serde_json::Value> {
+    ensure!(p.get(..8) == Some(b"SWEETXNU".as_slice()), "payload lacks SWEETXNU magic");
+    let version = rd_u32(p, 8)?;
+    let nsegs = rd_u32(p, 12)? as usize;
+    ensure!(nsegs > 0 && nsegs < 64, "implausible segment count {nsegs}");
+    let f: Vec<u64> = (0..7).map(|i| rd_u64(p, 0x10 + 8 * i)).collect::<Result<_>>()?;
+    let (virt_base, entry, adt_off, adt_size, kernel_end, phys_base, mem_size) =
+        (f[0], f[1], f[2] as usize, f[3] as usize, f[4], f[5], f[6]);
+    let cmdline = cstr(p.get(SWEET_CMDLINE..SWEET_CMDLINE + SWEET_CMDLINE_LEN).context("truncated cmdline")?);
+    let mut segs = Vec::new();
+    for i in 0..nsegs {
+        let o = SWEET_SEG_TABLE + 32 * i;
+        let (va, vs, fo, fs) = (rd_u64(p, o)?, rd_u64(p, o + 8)?, rd_u64(p, o + 16)? as usize, rd_u64(p, o + 24)? as usize);
+        ensure!(fo + fs <= p.len(), "segment {i} file range {fo:#x}+{fs:#x} exceeds payload");
+        ensure!(fs as u64 <= vs, "segment {i} file size exceeds vm size");
+        segs.push(serde_json::json!({
+            "vmaddr": format!("{va:#x}"), "vmsize": format!("{vs:#x}"),
+            "file_off": format!("{fo:#x}"), "file_size": format!("{fs:#x}"),
+            "phys": format!("{:#x}", va.wrapping_sub(virt_base).wrapping_add(phys_base)),
+        }));
+    }
+    ensure!(adt_off + adt_size <= p.len(), "ADT range exceeds payload");
+    let adt = &p[adt_off..adt_off + adt_size];
+    // ADT property: name[32], u32 length, value. RAMDisk = <phys u64, size u64>.
+    let ramdisk = adt.windows(8).position(|w| w == b"RAMDisk\0").and_then(|i| {
+        let pa = rd_u64(adt, i + 36).ok()?;
+        let sz = rd_u64(adt, i + 44).ok()?;
+        Some(serde_json::json!({ "phys": format!("{pa:#x}"), "size": format!("{sz:#x}") }))
+    });
+    let mut warnings = Vec::new();
+    let rd_arg = cmdline.split_whitespace().find(|t| t.starts_with("rd="));
+    match (&ramdisk, rd_arg) {
+        (Some(_), Some("rd=md0")) => {}
+        (Some(_), _) => warnings.push("RAMDisk present but cmdline lacks rd=md0".to_string()),
+        (None, Some("rd=md0")) => warnings.push("cmdline has rd=md0 but no RAMDisk in ADT".to_string()),
+        _ => {}
+    }
+    if kernel_end.wrapping_sub(virt_base) > mem_size {
+        warnings.push("kernel_end lies outside the ADT DRAM window".to_string());
+    }
+    Ok(serde_json::json!({
+        "format": "SWEETXNU", "version": version, "size": p.len(), "sha256": sha256_hex(p),
+        "virt_base": format!("{virt_base:#x}"), "entry": format!("{entry:#x}"),
+        "kernel_end": format!("{kernel_end:#x}"), "phys_base": format!("{phys_base:#x}"),
+        "mem_size": format!("{mem_size:#x}"), "adt_off": format!("{adt_off:#x}"),
+        "adt_size": format!("{adt_size:#x}"), "cmdline": cmdline, "segments": segs,
+        "ramdisk": ramdisk, "warnings": warnings,
+    }))
+}
+
+fn inspect_image(k: &[u8]) -> Result<serde_json::Value> {
+    ensure!(k.get(56..60) == Some(b"ARMd".as_slice()), "kernel lacks ARM64 Image magic ARMd");
+    let image_size = rd_u64(k, 16)?;
+    let mut v = serde_json::json!({
+        "format": "ARM64 Image", "size": k.len(), "sha256": sha256_hex(k),
+        "text_offset": format!("{:#x}", rd_u64(k, 8)?), "image_size": format!("{image_size:#x}"),
+        "flags": format!("{:#x}", rd_u64(k, 24)?),
+    });
+    if k.get(J7XNPAY_OFFSET..J7XNPAY_OFFSET + 8) == Some(b"J7XNPAY1".as_slice()) {
+        let len = rd_u64(k, J7XNPAY_OFFSET + 8)? as usize;
+        let start = J7XNPAY_OFFSET + 16;
+        let payload = k.get(start..start + len).context("J7XNPAY1 length exceeds kernel Image")?;
+        v["j7xnpay1_len"] = serde_json::json!(len);
+        v["payload"] = inspect_sweetxnu(payload)?;
+        if (image_size as usize) < start + len {
+            v["warnings"] = serde_json::json!(["Image image_size is smaller than the embedded payload"]);
+        }
+    } else {
+        v["payload"] = serde_json::Value::Null;
+    }
+    Ok(v)
+}
+
+fn inspect_bootimg(b: &[u8]) -> Result<serde_json::Value> {
+    let ksize = rd_u32(b, 8)? as usize;
+    let rsize = rd_u32(b, 16)? as usize;
+    let page = rd_u32(b, 36)? as usize;
+    let dtsize = rd_u32(b, 40)? as usize;
+    ensure!(page == SBOOT_PAGE, "unexpected page size {page}");
+    let k_off = page;
+    let r_off = k_off + page_up(ksize);
+    let d_off = r_off + page_up(rsize);
+    let end = d_off + page_up(dtsize);
+    ensure!(end <= b.len(), "boot.img truncated: needs {end:#x}, have {:#x}", b.len());
+    let kernel = &b[k_off..k_off + ksize];
+    let ramdisk = &b[r_off..r_off + rsize];
+    let dt = &b[d_off..d_off + dtsize];
+    let mut h = sha1::Sha1::new();
+    for part in [kernel, ramdisk, dt] {
+        h.update(part);
+        h.update((part.len() as u32).to_le_bytes());
+    }
+    let id_ok = h.finalize().as_slice() == &b[576..596];
+    let mut warnings = Vec::new();
+    if dt.get(..4) != Some(b"DTBH".as_slice()) {
+        warnings.push("dt section lacks DTBH magic".to_string());
+    }
+    if !id_ok {
+        warnings.push("header SHA-1 id does not match sections".to_string());
+    }
+    if b.get(end..end + 16) != Some(b"SEANDROIDENFORCE".as_slice()) {
+        warnings.push("SEANDROIDENFORCE trailer missing".to_string());
+    }
+    let kernel_info = if kernel.get(56..60) == Some(b"ARMd".as_slice()) {
+        inspect_image(kernel)?
+    } else {
+        serde_json::json!({ "format": "raw", "size": ksize, "sha256": sha256_hex(kernel) })
+    };
+    Ok(serde_json::json!({
+        "format": "S-Boot ANDROID!", "size": b.len(), "sha256": sha256_hex(b),
+        "name": cstr(&b[48..64]), "cmdline": cstr(&b[64..576]),
+        "kernel_addr": format!("{:#x}", rd_u32(b, 12)?), "ramdisk_size": rsize,
+        "dt_size": dtsize, "dt_entries": if dt.get(..4) == Some(b"DTBH".as_slice()) { rd_u32(dt, 8).ok() } else { None },
+        "sha1_id_ok": id_ok, "kernel": kernel_info, "warnings": warnings,
+    }))
+}
+
+fn cmd_inspect(path: &Path) -> Result<()> {
+    let data = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let v = match data.get(..8) {
+        Some(b"ANDROID!") => inspect_bootimg(&data)?,
+        Some(b"SWEETXNU") => inspect_sweetxnu(&data)?,
+        _ if data.get(56..60) == Some(b"ARMd".as_slice()) => inspect_image(&data)?,
+        _ => bail!("{}: not an S-Boot boot.img, ARM64 Image or SWEETXNU payload", path.display()),
+    };
+    println!("{}", serde_json::to_string_pretty(&v)?);
+    Ok(())
 }

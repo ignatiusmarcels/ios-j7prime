@@ -471,3 +471,28 @@ the fade loop can then write the whole panel without leaving the mapping.
 accept wrap selectors") was never compiled: this repository builds only from `xnu/patches/*.patch`,
 which are copied into the builder. The file is removed. The wrap selectors (sel 6/7) are still
 refused by 0320 and the `backboardd wrap sel 6 refused` pacing line is still open.
+
+## 2026-12-04 — ignatiusmarcels fork, Phase 1 (non-destructive bring-up tooling)
+
+State of the fork `ignatiusmarcels/ios-j7prime` on this user's SM-G610F (no device boot of these
+changes yet; everything below is source or host-tool evidence only):
+
+- **TWRP 3.5.0_9-0** is in RECOVERY (p11), flashed with Heimdall over WinUSB, and off-device
+  SHA-256-verified backups of the GPT, EFS, CPEFS, m9kefs1-3, PARAM, stock BOOT, RADIO,
+  PERSISTENT, PERSDATA, STEADY and BOTA0/1 exist (kept out of git).
+- **0410-j7-failsafe-twrp.patch** (j7hw=1 path in `bsd/dev/a5xelte_keys.c`): holding VolUp+VolDown
+  for 1.5 s (150 x 10 ms key-thread ticks) writes PMU 0x10480000 INFORM2=0x12345678,
+  INFORM3=0x12345674, SWRESET=1 to reboot into TWRP. Only those named PMU registers are touched
+  (no sweeps, see 0306/0307). `j7failsafe=0` disables it. `j7wdt=1` adds a read-only log of
+  PMU RST_STAT, CMU_PERI+0x810 and watchdog@10170000 WTCON/WTDAT/WTCNT. Checked with
+  `git apply --check` against `a5xelte_keys.c` rebuilt from 0118/0210/0220/0300/0301; not yet
+  built in CI or run on hardware.
+- **rd=md0 RAMDisk path:** `hfs-test-image` (workflow_dispatch, default 16 MiB `J7TEST` volume with
+  `/J7_PHASE1_RAMDISK_TEST`) and `j7-boot` input `ramdisk_run_id`, which passes the image to
+  `mkpayload.py --ramdisk` and appends `rd=md0` if the cmdline has no `rd=`. This boots a root
+  from RAM with no SYSTEM/USERDATA write.
+- **`j7tool inspect <file>`** parses an S-Boot `ANDROID!` image (section layout, SHA-1 id, DTBH,
+  SEANDROIDENFORCE), the ARM64 Image `J7XNPAY1` wrapper and the `SWEETXNU` header, segments,
+  cmdline and ADT `RAMDisk`, and warns on rd=md0/RAMDisk mismatches. On the upstream
+  `j7-boot-44906332073` artifacts it reports `sha1_id_ok: true`, no warnings, and the embedded
+  payload SHA-256 equals `payload.bin`.

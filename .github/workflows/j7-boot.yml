@@ -6,6 +6,10 @@ on:
       kernel_run_id:
         description: "Run id of an xnu workflow run built with machine_config A5XELTE (the number in its URL)"
         required: true
+      ramdisk_run_id:
+        description: "Optional run id of hfs-test-image workflow to embed as md0 RAMDisk (auto-adds rd=md0 if unset in cmdline)"
+        required: false
+        default: ""
       cmdline:
         description: "XNU boot-args (cpus=8 needs the kernel built with 0304; cpus=4 = boot cluster only; add emmcfast=1 for 0305)"
         default: "debug=0xc serial=3 cpus=8 keepsyms=1 -noprogress"
@@ -102,12 +106,31 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet pyimg4
           "$RUNNER_TEMP/venv/bin/pyimg4" im4p extract -i "ipsw/$path" -o "research/ipsw-x/$board.adt"
           ls -l "research/ipsw-x/$board.adt"
+      - name: Download optional RAMDisk image
+        if: ${{ inputs.ramdisk_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euxo pipefail
+          mkdir -p out/ramdisk
+          gh run download "${{ inputs.ramdisk_run_id }}" -D out/ramdisk
+          find out/ramdisk -type f -name '*.gz' -exec gzip -dc {} + > out/hfstest.img
+          ls -lh out/hfstest.img
+
       - name: ADT, embedded payload and boot image
         run: |
           set -euxo pipefail
           mkdir -p out
           ls -l kernel
           cmdline="${{ inputs.cmdline }}"
+          ramdisk_arg=""
+          if [ -f out/hfstest.img ]; then
+            ramdisk_arg="--ramdisk out/hfstest.img"
+            case " $cmdline " in
+              *" rd="*) ;;
+              *) cmdline="$cmdline rd=md0" ;;
+            esac
+          fi
           iphone8=""
           if [ "${{ inputs.iphone8plus }}" = "true" ]; then
             iphone8="--iphone8plus"
@@ -117,7 +140,7 @@ jobs:
             cmdline="$cmdline sweetfb_scale=1 sweetfb_lw=750 sweetfb_lh=1334"
           fi
           python3 tools/mkadt_j7prime.py out/j7prime.adt --board "${{ inputs.board || 'd21ap' }}" $iphone8
-          python3 tools/mkpayload.py kernel/kernel.development.a5xelte out/j7prime.adt out/payload.bin --cmdline "$cmdline"
+          python3 tools/mkpayload.py kernel/kernel.development.a5xelte out/j7prime.adt out/payload.bin --cmdline "$cmdline" $ramdisk_arg
           python3 tools/mkembeddedkernel.py shim/j7prime/outxnu/Image out/payload.bin out/embedded-kernel.Image
           python3 tools/mkdtbh.py -o out/dt.img device/on7xelte.dtb
           python3 tools/mkj7img.py --kernel out/embedded-kernel.Image --dt out/dt.img --name j7xnu -o out/j7-xnu-boot.img

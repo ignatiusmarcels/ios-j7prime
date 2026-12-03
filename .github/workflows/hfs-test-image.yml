@@ -1,12 +1,21 @@
 name: hfs-test-image
 
 # A small partition-less HFSX volume for the first root-mount test on
-# herolte (rd=ufsroot0 ufsroot=USERDATA). It has no launchd: a successful
-# boot mounts it and then panics on the missing /sbin/launchd.
+# j7prime (rd=md0) or herolte (rd=ufsroot0 ufsroot=USERDATA). It has no launchd:
+# a successful boot mounts it and then panics on the missing /sbin/launchd.
 on:
   workflow_dispatch:
+    inputs:
+      size_mb:
+        description: "Volume size in MiB (16 MiB recommended for rd=md0)"
+        required: false
+        default: "16"
+      volname:
+        description: "HFSX volume name"
+        required: false
+        default: "J7TEST"
   push:
-    branches: [herolte]
+    branches: [main, herolte]
     paths:
       - ".github/workflows/hfs-test-image.yml"
 
@@ -15,15 +24,17 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 20
     steps:
-      - name: Create 32 MiB HFSX volume
+      - name: Create HFSX volume
         run: |
           set -euo pipefail
-          hdiutil create -size 32m -fs "Case-sensitive Journaled HFS+" \
-            -volname HEROTEST -layout NONE -type UDIF -o hfstest
-          dev=$(hdiutil attach -nobrowse -owners on hfstest.dmg | awk '/HEROTEST/ {print $1}')
-          vol=/Volumes/HEROTEST
+          SIZE_MB="${{ inputs.size_mb || '16' }}"
+          VOLNAME="${{ inputs.volname || 'J7TEST' }}"
+          hdiutil create -size "${SIZE_MB}m" -fs "Case-sensitive Journaled HFS+" \
+            -volname "$VOLNAME" -layout NONE -type UDIF -o hfstest
+          dev=$(hdiutil attach -nobrowse -owners on hfstest.dmg | awk -v vol="$VOLNAME" '$0 ~ vol {print $1}')
+          vol="/Volumes/$VOLNAME"
           sudo mkdir -p "$vol/private/var" "$vol/sbin"
-          echo "herolte root mount test $(date -u +%FT%TZ)" | sudo tee "$vol/HEROLTE_ROOT_TEST" >/dev/null
+          echo "j7prime rd=md0 phase1 test $(date -u +%FT%TZ)" | sudo tee "$vol/J7_PHASE1_RAMDISK_TEST" >/dev/null
           ls -la "$vol"
           hdiutil detach "$dev"
           hdiutil convert hfstest.dmg -format UDTO -o hfstest
