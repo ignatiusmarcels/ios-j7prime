@@ -1,0 +1,32 @@
+[package]
+name = "j7tool"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Samsung Galaxy J7 Prime (SM-G610F / on7xelte) iOS port host tool, built on akshaynexus/OneiOS and crates.io libraries"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+# Cross-platform ordered JSON crate imported directly from akshaynexus/OneiOS (MIT license).
+oneios-json = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+
+# POSIX/macOS/Linux crates from akshaynexus/OneiOS (MIT license; use POSIX fd/mmap/setpriority).
+[target.'cfg(unix)'.dependencies]
+oneios-common = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+oneios-ksym = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+oneios-sym = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+oneios-a64 = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+oneios-image = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+oneios-tweaks = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+oneios-ios = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+oneios-ioslog = { git = "https://github.com/akshaynexus/OneiOS", rev = "f7107097d2667de40f82d01be5b73b381cef8bad" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
